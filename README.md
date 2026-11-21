@@ -81,6 +81,8 @@ The first `--apply` on a big backlog can take several minutes, mostly deleting `
 | `--fetch` | off | `git fetch --prune` first, so merged / deleted-on-remote is current |
 | `--idle H` | 24 | hours untouched before a merged worktree is removed |
 | `--stale D` | 7 | days untouched before an unmerged worktree is removed |
+| `--branches` | off | also delete local branches whose work is already in main: merged, squash/rebase-merged (detected by a trial merge), or remote deleted. Unmerged work is never touched |
+| `--remote` | off | with `--branches`: also delete such branches on origin (`git push --delete`), skipping ones pushed within `--idle` hours |
 | `--all` | off | also list KEEP rows, with the reason |
 | `--json` | off | machine-readable output |
 
@@ -92,9 +94,10 @@ Paste this into `AGENTS.md` or `CLAUDE.md`:
 Worktrees: lock the worktree you work in with
 `git worktree lock --reason "<task>" <path>` and unlock it when you finish.
 To check for leftovers, run `wtclean --json`. Only run `wtclean --apply` when the user asks.
+Stale branches are opt-in: `wtclean --branches [--remote]` (dry run first; `--remote` deletes on origin).
 ```
 
-`--json` returns one object per worktree: `path`, `branch`, `action` (`remove` / `prune` / `keep`), `reason`, `idle_h`.
+`--json` returns one object per worktree: `path`, `branch`, `action` (`remove` / `prune` / `keep`), `reason`, `idle_h`. With `--branches`, branch rows add `kind` (`branch` / `remote`) and use the repo path as `path`.
 
 Or run it on a schedule. This crontab line cleans up every Monday at 9am:
 

@@ -10,8 +10,10 @@ so git itself refuses anything dirty. Branches are only deleted with
   wtclean --scan ~/code        # every repo under a dir (depth 3)
   wtclean --apply              # actually remove the REMOVE rows
   wtclean --json               # machine-readable, for agents
+  wtclean --branches           # also drop local branches whose work is already in main
+  wtclean --branches --remote  # ...and the same on origin (git push --delete)
 """
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 import argparse, filecmp, json, os, shutil, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor
@@ -139,6 +141,51 @@ def scan_repo(repo, idle_min, stale_h):
         return list(ex.map(lambda w: classify(main, w, base, gone, idle_min, stale_h), wts[1:]))
 
 
+def is_obsolete(repo, base, br, gone=False):
+    """Why a branch's work is already in base, or None. Never guesses on unmerged work."""
+    if git(repo, "merge-base", "--is-ancestor", br, base)[0] == 0:
+        return f"merged into {base}"
+    if gone:
+        return "remote branch gone (PR closed/squashed)"
+    # squash/rebase merges leave the branch tip outside base's history, but merging it
+    # into base would change nothing: the result tree equals base's tree
+    rc, out, _ = git(repo, "merge-tree", "--write-tree", base, br)
+    if rc == 0 and out.splitlines()[0] == git(repo, "rev-parse", f"{base}^{{tree}}")[1]:
+        return f"changes already in {base} (squash/rebase merge)"
+    return None
+
+
+def scan_branches(repo, base, idle_min, remote):
+    """Rows for local (and optionally origin) branches that are safe to delete."""
+    protected = {"main", "master", "develop", "HEAD", base.removeprefix("origin/")}
+    pinned = {w.get("branch", "").removeprefix("refs/heads/") for w in worktrees(repo)}
+    _, refs, _ = git(repo, "for-each-ref", "--format=%(refname:short)|%(upstream:track)|%(committerdate:unix)", "refs/heads")
+    jobs = []
+    for l in refs.splitlines():
+        b, track, _ts = l.split("|")
+        if b in protected or b in pinned:
+            continue
+        jobs.append(("branch", b, "[gone]" in track, 0))
+    if remote:
+        _, refs, _ = git(repo, "for-each-ref", "--format=%(refname:short)|%(committerdate:unix)", "refs/remotes/origin")
+        for l in refs.splitlines():
+            b, ts = l.split("|")
+            name = b.removeprefix("origin/")
+            if name not in protected and b != "origin":
+                jobs.append(("remote", b, False, float(ts)))
+
+    def one(j):
+        kind, b, gone, ts = j
+        row = {"repo": repo, "path": repo, "branch": b, "kind": kind, "action": "keep", "reason": ""}
+        if kind == "remote" and (time.time() - ts) / 3600 < idle_min:
+            return {**row, "reason": "pushed recently"}
+        why = is_obsolete(repo, base, b, gone)
+        return {**row, "action": "remove", "reason": why} if why else {**row, "reason": "unmerged work"}
+
+    with ThreadPoolExecutor(16) as ex:
+        return list(ex.map(one, jobs))
+
+
 def find_repos(root, depth=3):
     root = os.path.expanduser(root)
     for d, subs, _ in os.walk(root):
@@ -153,6 +200,17 @@ def find_repos(root, depth=3):
 
 def plural(n, word):
     return f"{n} {word}{'' if n == 1 else 's'}"
+
+
+def apply_branches(rows):
+    for r in rows:
+        if r["action"] != "remove":
+            continue
+        if r["kind"] == "remote":
+            rc, _, err = git(r["repo"], "push", "origin", "--delete", r["branch"].removeprefix("origin/"))
+        else:  # -D: squash-merged branches fail -d, but we proved the work is in base
+            rc, _, err = git(r["repo"], "branch", "-D", r["branch"])
+        r["result"] = "deleted" if rc == 0 else f"failed: {err.splitlines()[-1] if err else rc}"
 
 
 def apply(rows):
@@ -184,6 +242,8 @@ def main():
     p.add_argument("--stale", type=float, default=7, help="days idle before an UNMERGED worktree counts as dead (default 7)")
     p.add_argument("--apply", action="store_true", help="remove the REMOVE rows (default: dry run)")
     p.add_argument("--fetch", action="store_true", help="git fetch --prune first, so merged/gone is current")
+    p.add_argument("--branches", action="store_true", help="also delete local branches whose work is already in main (merged, squashed, or remote gone)")
+    p.add_argument("--remote", action="store_true", help="with --branches: also delete such branches on origin")
     p.add_argument("--json", action="store_true", help="print JSON (for agents)")
     p.add_argument("--all", action="store_true", help="also list KEEP rows")
     a = p.parse_args()
@@ -206,6 +266,11 @@ def main():
     rows = [row for r in sorted(repos) for row in scan_repo(r, a.idle, a.stale * 24)]
     if a.apply:
         apply(rows)
+    if a.branches:  # after worktree removal, so branches those worktrees pinned are free
+        brows = [row for r in sorted(repos) for row in scan_branches(r, default_branch(r), a.idle, a.remote)]
+        if a.apply:
+            apply_branches(brows)
+        rows += brows
 
     if a.json:
         json.dump(rows, sys.stdout, indent=1)
@@ -223,10 +288,17 @@ def main():
             tag = paint[r["action"]] + tag + "\033[0m"
         print(f"{tag} {r['path'].replace(home, '~'):<{pw}}  {r['branch'][:38]:<{bw}}   {r['reason']}"
               + (f"  -> {r['result']}" if "result" in r else ""))
-    n = {k: sum(r["action"] == k for r in rows) for k in ("remove", "prune", "keep")}
+    wrows = [r for r in rows if "kind" not in r]
+    n = {k: sum(r["action"] == k for r in wrows) for k in ("remove", "prune", "keep")}
     verb = "removed" if a.apply else "would remove"
-    print(f"\n{plural(len(rows), 'worktree')} in {plural(len(repos), 'repo')}: {verb} {n['remove']}, "
-          f"prune {n['prune']}, keep {n['keep']}" + ("" if a.apply else "  (dry run: add --apply to do it)"))
+    print(f"\n{plural(len(wrows), 'worktree')} in {plural(len(repos), 'repo')}: {verb} {n['remove']}, "
+          f"prune {n['prune']}, keep {n['keep']}")
+    if a.branches:
+        brm = sum(r["action"] == "remove" for r in rows if "kind" in r)
+        print(f"{brm} obsolete {'branch' if brm == 1 else 'branches'} {'deleted' if a.apply else 'would be deleted'}"
+              f" ({sum(r['action'] == 'keep' for r in rows if 'kind' in r)} kept: unmerged work)")
+    if not a.apply:
+        print("(dry run: add --apply to do it)")
     if any(r.get("result", "").startswith("failed") for r in rows):
         sys.exit(1)
 
