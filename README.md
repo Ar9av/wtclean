@@ -29,9 +29,10 @@ The obvious fixes don't work:
 It looks at every worktree and sorts it into one of three groups:
 
 - **REMOVE** if it's clean and either
-  - its branch is merged or the remote branch was deleted, and it's been idle for 24 hours, or
+  - its branch is merged (a plain merge, or a squash/rebase merge, which is detected offline with a trial merge), or the remote branch was deleted, and it's been idle for 24 hours, or
   - it's unmerged and has been idle for 7 days. The folder is removed and the branch is kept.
 - **PRUNE** if the folder is already gone and git still lists it.
+- **ORPHAN** (with `--scan`) if a folder still looks like a worktree but its metadata in the main repo is gone. Git can't see these, so nothing else ever cleans them up. They're reported only; wtclean never `rm -rf`s anything.
 - **KEEP** if it has uncommitted changes, is locked, has a process running inside it, was used recently, holds a `.env` the main checkout doesn't have, or is a detached checkout with unpushed commits.
 
 It's a dry run until you add `--apply`.
@@ -83,7 +84,7 @@ The first `--apply` on a big backlog can take several minutes, mostly deleting `
 | `--stale D` | 7 | days untouched before an unmerged worktree is removed |
 | `--branches` | off | also delete local branches whose work is already in main: merged, squash/rebase-merged (detected by a trial merge), or remote deleted. Unmerged work is never touched |
 | `--remote` | off | with `--branches`: also delete such branches on origin (`git push --delete`), skipping ones pushed within `--idle` hours |
-| `--all` | off | also list KEEP rows, with the reason |
+| `--all` | off | also list KEEP rows, with the reason (uncommitted ones name the first files) |
 | `--json` | off | machine-readable output |
 
 ## Use it from your agents
@@ -97,7 +98,7 @@ To check for leftovers, run `wtclean --json`. Only run `wtclean --apply` when th
 Stale branches are opt-in: `wtclean --branches [--remote]` (dry run first; `--remote` deletes on origin).
 ```
 
-`--json` returns one object per worktree: `path`, `branch`, `action` (`remove` / `prune` / `keep`), `reason`, `idle_h`. With `--branches`, branch rows add `kind` (`branch` / `remote`) and use the repo path as `path`.
+`--json` returns one object per worktree: `path`, `branch`, `action` (`remove` / `prune` / `keep` / `orphan`), `reason`, `idle_h`, and `mb` (disk it would free) on `remove` rows. With `--branches`, branch rows add `kind` (`branch` / `remote`) and use the repo path as `path`.
 
 Or run it on a schedule. This crontab line cleans up every Monday at 9am:
 

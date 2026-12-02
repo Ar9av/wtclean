@@ -12,8 +12,11 @@ so git itself refuses anything dirty. Branches are only deleted with
   wtclean --json               # machine-readable, for agents
   wtclean --branches           # also drop local branches whose work is already in main
   wtclean --branches --remote  # ...and the same on origin (git push --delete)
+
+Squash/rebase-merged worktrees are detected offline (trial merge), no `gh` or --fetch needed.
+With --scan, folders whose worktree metadata is gone (ORPHAN) are reported but never deleted.
 """
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 import argparse, filecmp, json, os, shutil, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor
@@ -107,7 +110,11 @@ def classify(repo, wt, base, gone, idle_min, stale_h):
     row["idle_h"] = round(idle)
     rc, dirty, _ = git(path, "status", "--porcelain")
     if rc or dirty:
-        return {**row, "reason": f"uncommitted changes ({plural(len(dirty.splitlines()), 'file')})" if not rc else "status failed"}
+        if rc:
+            return {**row, "reason": "status failed"}
+        files = [l.split(None, 1)[-1] for l in dirty.splitlines()]  # git() strips the first line's leading space
+        more = f" +{len(files) - 2}" if len(files) > 2 else ""
+        return {**row, "reason": f"uncommitted: {', '.join(files[:2])}{more}"}
     if idle < idle_min:
         return {**row, "reason": f"active {idle:.0f}h ago"}
     secrets = unique_secrets(path, repo)
@@ -118,6 +125,10 @@ def classify(repo, wt, base, gone, idle_min, stale_h):
         return {**row, "action": "remove", "reason": f"merged into {base}", "del_branch": bool(branch)}
     if branch in gone:
         return {**row, "action": "remove", "reason": "remote branch gone (PR closed/squashed)"}
+    if branch:  # squash/rebase merge: tip isn't in base's history but merging it changes nothing
+        why = is_obsolete(repo, base, branch)
+        if why:  # branch kept: `git branch -d` refuses squashed work, use --branches to drop it
+            return {**row, "action": "remove", "reason": why}
     if not branch:  # detached: only safe if its commits live on some remote ref
         _, on_remote, _ = git(repo, "for-each-ref", "--contains", sha, "--count=1", "refs/remotes")
         if not on_remote:
@@ -129,6 +140,14 @@ def classify(repo, wt, base, gone, idle_min, stale_h):
     return {**row, "action": "remove", "reason": f"idle {idle / 24:.0f}d, branch kept"}
 
 
+def dirsize_mb(path):
+    r = subprocess.run(["du", "-sk", path], capture_output=True, text=True)
+    try:
+        return int(r.stdout.split()[0]) // 1024
+    except (ValueError, IndexError):
+        return 0
+
+
 def scan_repo(repo, idle_min, stale_h):
     wts = worktrees(repo)
     if not wts:
@@ -138,7 +157,11 @@ def scan_repo(repo, idle_min, stale_h):
     _, refs, _ = git(main, "for-each-ref", "--format=%(refname:short)|%(upstream:track)", "refs/heads")
     gone = {l.split("|")[0] for l in refs.splitlines() if "[gone]" in l}
     with ThreadPoolExecutor(16) as ex:
-        return list(ex.map(lambda w: classify(main, w, base, gone, idle_min, stale_h), wts[1:]))
+        rows = list(ex.map(lambda w: classify(main, w, base, gone, idle_min, stale_h), wts[1:]))
+        todo = [r for r in rows if r["action"] == "remove"]
+        for r, mb in zip(todo, ex.map(lambda r: dirsize_mb(r["path"]), todo)):  # measure before it's deleted
+            r["mb"] = mb
+    return rows
 
 
 def is_obsolete(repo, base, br, gone=False):
@@ -186,10 +209,27 @@ def scan_branches(repo, base, idle_min, remote):
         return list(ex.map(one, jobs))
 
 
-def find_repos(root, depth=3):
+def orphan_gitdir(d):
+    """A worktree folder whose admin dir in the main repo is gone: git can't see it, so it
+    never shows up in `git worktree list` and nothing else will ever clean it up."""
+    f = os.path.join(d, ".git")
+    try:
+        with open(f) as fh:
+            line = fh.readline().strip()
+    except OSError:
+        return None
+    if line.startswith("gitdir: ") and not os.path.isdir(line[8:]):
+        return line[8:]
+    return None
+
+
+def find_repos(root, depth=3, orphans=None):
     root = os.path.expanduser(root)
-    for d, subs, _ in os.walk(root):
-        if ".git" in subs and os.path.isdir(os.path.join(d, ".git")):  # skip linked worktrees (.git file)
+    for d, subs, files in os.walk(root):
+        if orphans is not None and ".git" in files and orphan_gitdir(d):
+            orphans.append(d)
+            subs[:] = []
+        elif ".git" in subs and os.path.isdir(os.path.join(d, ".git")):  # skip linked worktrees (.git file)
             yield d
             subs[:] = []
         elif d[len(root):].count(os.sep) >= depth:
@@ -251,8 +291,9 @@ def main():
     BUSY = busy_dirs()
 
     repos = list(a.repos) or ([] if a.scan else ["."])
+    orphans = []
     if a.scan:
-        repos += list(find_repos(a.scan))
+        repos += list(find_repos(a.scan, orphans=orphans))
     found = set()
     for r in repos:
         rc, d, _ = git(os.path.expanduser(r), "rev-parse", "--path-format=absolute", "--git-common-dir")
@@ -272,27 +313,36 @@ def main():
             apply_branches(brows)
         rows += brows
 
+    orows = [{"repo": None, "path": d, "branch": "-", "action": "orphan", "orphan": True,
+              "reason": "worktree metadata is gone; safe to delete this folder by hand"} for d in sorted(orphans)]
+    rows += orows
     if a.json:
         json.dump(rows, sys.stdout, indent=1)
         print()
         return
     home = os.path.expanduser("~")
     color = sys.stdout.isatty()
-    paint = {"remove": "\033[31m", "prune": "\033[33m", "keep": "\033[32m"}
+    paint = {"remove": "\033[31m", "prune": "\033[33m", "keep": "\033[32m", "orphan": "\033[33m"}
     shown = [r for r in rows if r["action"] != "keep" or a.all]
     pw = max([len(r["path"].replace(home, "~")) for r in shown] + [10])
     bw = max([len(r["branch"][:38]) for r in shown] + [6])
     for r in shown:
         tag = r["action"].upper().ljust(6)
+        size = f" {r['mb'] / 1024:.1f}GB" if r.get("mb", 0) >= 1024 else f" {r['mb']}MB" if r.get("mb") else ""
         if color:
             tag = paint[r["action"]] + tag + "\033[0m"
-        print(f"{tag} {r['path'].replace(home, '~'):<{pw}}  {r['branch'][:38]:<{bw}}   {r['reason']}"
+        print(f"{tag} {r['path'].replace(home, '~'):<{pw}}  {r['branch'][:38]:<{bw}}   {r['reason']}{size}"
               + (f"  -> {r['result']}" if "result" in r else ""))
-    wrows = [r for r in rows if "kind" not in r]
+    wrows = [r for r in rows if "kind" not in r and not r.get("orphan")]
     n = {k: sum(r["action"] == k for r in wrows) for k in ("remove", "prune", "keep")}
     verb = "removed" if a.apply else "would remove"
     print(f"\n{plural(len(wrows), 'worktree')} in {plural(len(repos), 'repo')}: {verb} {n['remove']}, "
           f"prune {n['prune']}, keep {n['keep']}")
+    freed = sum(r.get("mb", 0) for r in wrows if r["action"] == "remove")
+    if freed:
+        print(f"{'freed' if a.apply else 'would free'} ~{freed / 1024:.1f}GB")
+    if orows:
+        print(f"{plural(len(orows), 'orphan folder')} (gitdir missing): delete by hand, wtclean never rm -rf's")
     if a.branches:
         brm = sum(r["action"] == "remove" for r in rows if "kind" in r)
         print(f"{brm} obsolete {'branch' if brm == 1 else 'branches'} {'deleted' if a.apply else 'would be deleted'}"

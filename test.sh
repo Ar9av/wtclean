@@ -9,6 +9,8 @@ echo .env > .gitignore; git add .gitignore; git commit -q -m init; git push -q o
 c() { git -C "$1" commit -q --allow-empty -m "$2"; }
 
 git worktree add -q ../merged -b merged;    c ../merged m; git merge -q --ff-only merged; git push -q origin HEAD:main
+git worktree add -q ../squashed -b squashed; echo s > ../squashed/s.txt; git -C ../squashed add s.txt; c ../squashed s
+git merge -q --squash squashed; git commit -q -m "squash s"; git push -q origin HEAD:main   # squash merge: tip not in main's history
 git worktree add -q ../dirty -b dirty;      echo x > ../dirty/f
 git worktree add -q ../unmerged -b unmerged; c ../unmerged u
 git worktree add -q ../gone-dir -b gone-dir; rm -rf ../gone-dir
@@ -21,13 +23,13 @@ git worktree add -q ../busy -b busy;       (cd ../busy && exec sleep 60) & SLEEP
 out=$("$WT" --json --idle 0 --stale 0 . | python3 -c '
 import json,sys; print(" ".join(r["path"].rsplit("/",1)[1] + "=" + r["action"] for r in json.load(sys.stdin)))')
 echo "$out"
-for want in secret=keep busy=keep merged=remove dirty=keep unmerged=remove gone-dir=prune detached=keep locked=keep; do
+for want in squashed=remove secret=keep busy=keep merged=remove dirty=keep unmerged=remove gone-dir=prune detached=keep locked=keep; do
   [[ " $out " == *" $want "* ]] || { echo "FAIL: expected $want"; exit 1; }
 done
 "$WT" --idle 24 --json . | grep -q '"active' || { echo "FAIL: fresh worktree should be active"; exit 1; }
 
 "$WT" --apply --idle 0 --stale 0 . >/dev/null
-[ ! -d ../merged ] && [ ! -d ../unmerged ] && [ -f ../dirty/f ] && [ -d ../detached ] && [ -d ../locked ] && [ -f ../secret/.env ] && [ -d ../busy ] || { echo "FAIL: apply"; exit 1; }
+[ ! -d ../merged ] && [ ! -d ../squashed ] && [ ! -d ../unmerged ] && [ -f ../dirty/f ] && [ -d ../detached ] && [ -d ../locked ] && [ -f ../secret/.env ] && [ -d ../busy ] || { echo "FAIL: apply"; exit 1; }
 git rev-parse -q --verify refs/heads/merged >/dev/null && { echo "FAIL: merged branch should be deleted"; exit 1; }
 git rev-parse -q --verify refs/heads/unmerged >/dev/null || { echo "FAIL: unmerged branch must survive"; exit 1; }
 git worktree list | grep -q gone-dir && { echo "FAIL: gone-dir not pruned"; exit 1; }
@@ -45,4 +47,10 @@ assert d.get("um")=="keep" and d.get("origin/um")=="keep", d' || { echo "FAIL: b
 git rev-parse -q --verify refs/heads/sq >/dev/null && { echo "FAIL: squashed branch survives"; exit 1; }
 git ls-remote --exit-code origin sq >/dev/null 2>&1 && { echo "FAIL: remote sq survives"; exit 1; }
 git rev-parse -q --verify refs/heads/um >/dev/null && git ls-remote --exit-code origin um >/dev/null || { echo "FAIL: unmerged um must survive"; exit 1; }
+# orphan: worktree folder whose metadata is gone is reported, never deleted
+mkdir "$T/orphan"; echo "gitdir: $T/main/.git/worktrees/orphan" > "$T/orphan/.git"
+"$WT" --scan "$T" --json | python3 -c '
+import json,sys; d={r["path"].rsplit("/",1)[1]:r["action"] for r in json.load(sys.stdin)}
+assert d.get("orphan")=="orphan", d' || { echo "FAIL: orphan not reported"; exit 1; }
+"$WT" --scan "$T" --apply >/dev/null; [ -d "$T/orphan" ] || { echo "FAIL: orphan must never be deleted"; exit 1; }
 echo PASS
